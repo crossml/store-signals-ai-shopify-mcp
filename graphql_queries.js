@@ -828,7 +828,114 @@ const returnRequestMutation = `mutation ReturnRequest($input: ReturnRequestInput
   }
 }`;
 
+// Orders by a search string (`name:#1013`, `email:a@b.com`), newest first.
+// Replaces the REST orders.json lookups (public apps must use GraphQL only).
+// utils.restOrder turns each node back into the REST shape that formatOrder,
+// verifyOrderIdentity and the tools read, so they did not have to change.
+// The shop's time zone comes along so times read like REST's (shop-local).
+// - Variables: { first: Int!, query: String! }
+const orderSearchQuery = `query OrderSearch($first: Int!, $query: String!) {
+  shop { ianaTimezone }
+  orders(first: $first, query: $query, sortKey: CREATED_AT, reverse: true) {
+    nodes {
+      id
+      legacyResourceId
+      name
+      number
+      email
+      phone
+      customer {
+        lastName
+        defaultEmailAddress { emailAddress }
+        defaultPhoneNumber { phoneNumber }
+        defaultAddress { zip }
+      }
+      displayFinancialStatus
+      displayFulfillmentStatus
+      cancelledAt
+      cancelReason
+      createdAt
+      currencyCode
+      presentmentCurrencyCode
+      totalPriceSet { shopMoney { amount } }
+      currentTotalPriceSet { shopMoney { amount } }
+      subtotalPriceSet { shopMoney { amount } }
+      totalTaxSet { shopMoney { amount } }
+      totalDiscountsSet { shopMoney { amount } }
+      totalShippingPriceSet { shopMoney { amount } }
+      discountCodes
+      paymentGatewayNames
+      note
+      statusPageUrl
+      shippingAddress { ...OrderAddress }
+      billingAddress { ...OrderAddress }
+      refunds(first: 50) {
+        createdAt
+        transactions(first: 20) {
+          nodes { kind status amountSet { presentmentMoney { amount } } }
+        }
+      }
+      lineItems(first: 100) {
+        nodes {
+          id
+          name
+          quantity
+          unfulfilledQuantity
+          originalUnitPriceSet { shopMoney { amount } }
+          product { legacyResourceId }
+          variant { legacyResourceId }
+        }
+      }
+      fulfillments(first: 20) {
+        legacyResourceId
+        status
+        displayStatus
+        createdAt
+        updatedAt
+        trackingInfo(first: 1) { company number url }
+        fulfillmentLineItems(first: 100) { nodes { quantity lineItem { id } } }
+      }
+    }
+  }
+}
+fragment OrderAddress on MailingAddress {
+  firstName lastName name company address1 address2 city province
+  provinceCode country countryCodeV2 zip phone
+}`;
+
+// The delivery window of an order's first fulfillment order, for its
+// expected delivery date. Its own query so a store whose token can't read
+// fulfillment orders still gets the order itself.
+// - Variables: { id: ID! } (order GID)
+const orderDeliveryQuery = `query OrderDelivery($id: ID!) {
+  order(id: $id) {
+    fulfillmentOrders(first: 1) {
+      nodes { deliveryMethod { minDeliveryDateTime maxDeliveryDateTime } }
+    }
+  }
+}`;
+
+// An order's payment transactions (replaces REST transactions.json).
+// - Variables: { id: ID! } (order GID)
+const orderTransactionsQuery = `query OrderTransactions($id: ID!) {
+  shop { ianaTimezone }
+  order(id: $id) {
+    transactions(first: 100) {
+      id
+      kind
+      status
+      gateway
+      processedAt
+      amountSet { presentmentMoney { amount currencyCode } }
+      parentTransaction { id }
+    }
+  }
+}`;
+
 module.exports = {
+  orderSearchQuery,
+  orderDeliveryQuery,
+  orderTransactionsQuery,
   productSearchByQuery,
   collectionProductsQuery,
   storeMetadataQuery,

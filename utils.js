@@ -7,6 +7,9 @@ const {
   relatedProductsQuery,
   productSearchByQuery,
   getReturnableFulfillmentsQuery,
+  orderSearchQuery,
+  orderDeliveryQuery,
+  orderTransactionsQuery,
 } = require("./graphql_queries");
 const { getCache, setCache } = require("./cache");
 
@@ -70,8 +73,8 @@ const SortOption = Object.freeze({
 });
 
 // Mapping of user-friendly sort options to Shopify's sort keys and reverse flags
-// One Shopify API version (Admin GraphQL, Admin REST and Storefront) for
-// every call. SHOPIFY_API_VERSION in the environment overrides it.
+// One Shopify API version (Admin GraphQL and Storefront) for every call.
+// The REST Admin API is not used: public apps must use GraphQL only. SHOPIFY_API_VERSION in the environment overrides it.
 const SHOPIFY_API_VERSION = process.env.SHOPIFY_API_VERSION || "2026-10";
 
 const SHOPIFY_SORT_MAPPING = {
@@ -1089,21 +1092,270 @@ const formatDeliveryDate = (dateString) => {
   });
 };
 
-// Utility function to fetch fulfillment data for a specific order from Shopify's API.
-const getOrderFulfillmentData = async (order_id) => {
+// ── Orders over the Admin GraphQL API ──
+// Public apps must not use the REST Admin API. Orders are fetched with
+// GraphQL and turned back into the REST orders.json shape, because
+// formatOrder, verifyOrderIdentity and the tools read that shape.
+
+// How many orders a number search looks at: "#1013" can also match other
+// names, and only the exact one is kept.
+const ORDER_NAME_CANDIDATES = 5;
+
+// GraphQL's order fulfillment status in REST's words; any other value
+// (UNFULFILLED, IN_PROGRESS, ...) was null in REST.
+const FULFILLMENT_STATUS_REST = {
+  FULFILLED: "fulfilled",
+  PARTIALLY_FULFILLED: "partial",
+  RESTOCKED: "restocked",
+};
+
+// Run an Admin GraphQL operation for a shop; throws with Shopify's message
+// when it fails, so the calling tool reports the error.
+const adminQuery = async (shop, query, variables = {}) => {
+  const response = await callShopifyApi(
+    shop.baseUrl,
+    shop.storefrontAccessToken,
+    shop.adminAccessToken,
+    "POST",
+    "",
+    { query, variables },
+    true,
+  );
+  if (response?.errors?.length) {
+    throw new Error(response.errors.map((e) => e.message).join("; "));
+  }
+  return response?.data || {};
+};
+
+// A GraphQL amount ("699.0") as REST wrote it ("699.00"): with the
+// currency's usual number of decimals.
+const restAmount = (amount, currency) => {
+  let digits = 2;
   try {
-    const fulfillmentData = await callShopifyApi(
-      "GET",
-      `/admin/api/${SHOPIFY_API_VERSION}/orders/${order_id}/fulfillment_orders.json`,
-    );
+    digits = new Intl.NumberFormat("en", {
+      style: "currency",
+      currency,
+    }).resolvedOptions().maximumFractionDigits;
+  } catch {
+    // Unknown or missing currency code: keep two decimals.
+  }
+  return Number(amount ?? 0).toFixed(digits);
+};
 
-    if (fulfillmentData && fulfillmentData?.fulfillment_orders?.length) {
-      return fulfillmentData.fulfillment_orders[0];
+// A GraphQL UTC time in the shop's own time zone, as REST wrote it
+// ("2026-12-01T05:50:12Z" -> "2026-12-01T00:50:12-05:00").
+const shopTime = (value, timeZone) => {
+  if (!value || !timeZone) return value || null;
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+      timeZoneName: "longOffset",
+    })
+      .formatToParts(new Date(value))
+      .map((part) => [part.type, part.value]),
+  );
+  // "GMT-05:00" -> "-05:00"; plain "GMT" is UTC itself.
+  const offset = parts.timeZoneName.replace("GMT", "") || "+00:00";
+  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${offset}`;
+};
+
+// The numeric id REST used, from a GraphQL GID or legacyResourceId.
+const numericId = (value) => (value ? Number(gidNumber(value)) : null);
+
+// A GraphQL MailingAddress in REST's snake_case keys.
+const restAddress = (a) =>
+  a
+    ? {
+        first_name: a.firstName,
+        last_name: a.lastName,
+        name: a.name,
+        company: a.company,
+        address1: a.address1,
+        address2: a.address2,
+        city: a.city,
+        province: a.province,
+        province_code: a.provinceCode,
+        country: a.country,
+        country_code: a.countryCodeV2,
+        zip: a.zip,
+        phone: a.phone,
+      }
+    : null;
+
+// A line item's REST fulfillment_status: null until some of it shipped,
+// "fulfilled" once nothing is left to ship, else "partial". `shipped` is
+// the quantity in its active (not cancelled) fulfillments.
+const lineFulfillmentStatus = (item, shipped) => {
+  if (!shipped) return null;
+  return item.unfulfilledQuantity === 0 ? "fulfilled" : "partial";
+};
+
+// One orderSearchQuery node in the REST orders.json shape, with times in
+// the shop's `timeZone`. Only the fields this server reads are filled.
+const restOrder = (node, timeZone) => {
+  const customer = node.customer || {};
+  const time = (value) => shopTime(value, timeZone);
+  const amount = (set) => restAmount(set?.shopMoney?.amount, node.currencyCode);
+  // Quantity shipped per line item, from the active fulfillments.
+  const shipped = {};
+  for (const f of node.fulfillments || []) {
+    if (f.status === "CANCELLED") continue;
+    for (const fli of f.fulfillmentLineItems?.nodes || []) {
+      const id = fli.lineItem?.id;
+      shipped[id] = (shipped[id] || 0) + (fli.quantity || 0);
     }
+  }
+  return {
+    id: numericId(node.legacyResourceId),
+    admin_graphql_api_id: node.id,
+    name: node.name || "",
+    // GraphQL `number` is REST's order_number (1013 for "#1013").
+    order_number: node.number,
+    email: node.email,
+    contact_email: node.email,
+    phone: node.phone,
+    customer: {
+      email: customer.defaultEmailAddress?.emailAddress || null,
+      phone: customer.defaultPhoneNumber?.phoneNumber || null,
+      last_name: customer.lastName || null,
+      default_address: { zip: customer.defaultAddress?.zip || null },
+    },
+    financial_status: (node.displayFinancialStatus || "").toLowerCase(),
+    fulfillment_status:
+      FULFILLMENT_STATUS_REST[node.displayFulfillmentStatus] || null,
+    cancelled_at: time(node.cancelledAt),
+    cancel_reason: (node.cancelReason || "").toLowerCase() || null,
+    created_at: time(node.createdAt),
+    currency: node.currencyCode || "",
+    presentment_currency: node.presentmentCurrencyCode || "USD",
+    total_price: amount(node.totalPriceSet),
+    current_total_price: amount(node.currentTotalPriceSet),
+    subtotal_price: amount(node.subtotalPriceSet),
+    total_tax: amount(node.totalTaxSet),
+    total_discounts: amount(node.totalDiscountsSet),
+    total_shipping_price_set: {
+      shop_money: { amount: amount(node.totalShippingPriceSet) },
+    },
+    discount_codes: (node.discountCodes || []).map((code) => ({ code })),
+    payment_gateway_names: node.paymentGatewayNames || [],
+    note: node.note,
+    order_status_url: node.statusPageUrl || "",
+    shipping_address: restAddress(node.shippingAddress),
+    billing_address: restAddress(node.billingAddress),
+    refunds: (node.refunds || []).map((refund) => ({
+      created_at: time(refund.createdAt),
+      transactions: (refund.transactions?.nodes || []).map((t) => ({
+        kind: (t.kind || "").toLowerCase(),
+        status: (t.status || "").toLowerCase(),
+        amount: restAmount(
+          t.amountSet?.presentmentMoney?.amount,
+          node.presentmentCurrencyCode,
+        ),
+      })),
+    })),
+    line_items: (node.lineItems?.nodes || []).map((item) => ({
+      id: numericId(item.id),
+      product_id: numericId(item.product?.legacyResourceId),
+      variant_id: numericId(item.variant?.legacyResourceId),
+      name: item.name,
+      quantity: item.quantity,
+      fulfillment_status: lineFulfillmentStatus(item, shipped[item.id]),
+      price: amount(item.originalUnitPriceSet),
+    })),
+    fulfillments: (node.fulfillments || []).map((f) => ({
+      id: numericId(f.legacyResourceId),
+      status: (f.status || "").toLowerCase(),
+      // REST's shipment_status; formatOrder only checks for "delivered".
+      shipment_status: (f.displayStatus || "").toLowerCase() || null,
+      created_at: time(f.createdAt),
+      updated_at: time(f.updatedAt),
+      tracking_company: f.trackingInfo?.[0]?.company || null,
+      tracking_number: f.trackingInfo?.[0]?.number || null,
+      tracking_url: f.trackingInfo?.[0]?.url || null,
+      // REST listed the order's line items here (their ids are line item ids).
+      line_items: (f.fulfillmentLineItems?.nodes || []).map((fli) => ({
+        id: numericId(fli.lineItem?.id),
+      })),
+    })),
+  };
+};
 
-    return null;
+// Orders matching a Shopify order search, newest first, in REST shape.
+const searchOrders = async (shop, search, first) => {
+  const data = await adminQuery(shop, orderSearchQuery, {
+    first,
+    query: search,
+  });
+  const timeZone = data.shop?.ianaTimezone;
+  return (data.orders?.nodes || []).map((node) => restOrder(node, timeZone));
+};
+
+// One order by its number ("1013" or "#1013"), exact match only; null when
+// there is none.
+const findOrderByNumber = async (shop, orderNumber) => {
+  const clean = String(orderNumber).replace(/^#/, "").trim();
+  const orders = await searchOrders(
+    shop,
+    `name:${quoteSearchValue(`#${clean}`)}`,
+    ORDER_NAME_CANDIDATES,
+  );
+  return (
+    orders.find(
+      (o) =>
+        String(o.order_number) === clean ||
+        o.name === `#${clean}` ||
+        o.name === clean,
+    ) || null
+  );
+};
+
+// A customer's newest order by email; null when they have none.
+const findLatestOrderByEmail = async (shop, email) => {
+  const orders = await searchOrders(
+    shop,
+    `email:${quoteSearchValue(email)}`,
+    1,
+  );
+  return orders[0] || null;
+};
+
+// An order's payment transactions in REST's transactions.json shape.
+const fetchOrderTransactions = async (shop, order) => {
+  const data = await adminQuery(shop, orderTransactionsQuery, {
+    id: order.admin_graphql_api_id,
+  });
+  return (data.order?.transactions || []).map((t) => ({
+    id: numericId(t.id),
+    kind: (t.kind || "").toLowerCase(),
+    status: (t.status || "").toLowerCase(),
+    amount: restAmount(
+      t.amountSet?.presentmentMoney?.amount,
+      t.amountSet?.presentmentMoney?.currencyCode,
+    ),
+    currency: t.amountSet?.presentmentMoney?.currencyCode || null,
+    gateway: t.gateway,
+    processed_at: shopTime(t.processedAt, data.shop?.ianaTimezone),
+    parent_id: numericId(t.parentTransaction?.id),
+  }));
+};
+
+// The delivery window of an order's first fulfillment order, or null. Never
+// throws: a missing date must not fail the order lookup.
+const getDeliveryWindow = async (shop, order) => {
+  try {
+    const data = await adminQuery(shop, orderDeliveryQuery, {
+      id: order.admin_graphql_api_id,
+    });
+    return data.order?.fulfillmentOrders?.nodes?.[0]?.deliveryMethod || null;
   } catch (error) {
-    console.log("Error fetching order fulfillment status:", error);
+    console.log("Error fetching order delivery window:", error.message);
     return null;
   }
 };
@@ -1122,7 +1374,9 @@ const pickAddress = (a) =>
     : null;
 
 // Utility function to format order details received from Shopify API, including calculating cancel and return eligibility based on order status and timestamps. This can be used to provide customers with clear information about their orders and their options for cancellation or returns.
-const formatOrder = async (o) => {
+// `shop` ({ baseUrl, storefrontAccessToken, adminAccessToken }) is used to
+// look up the expected delivery date.
+const formatOrder = async (o, shop) => {
   // Extract shipment status from active fulfillments only
   const fulfillments = o.fulfillments || [];
   const activeFulfillments = fulfillments.filter(
@@ -1168,10 +1422,9 @@ const formatOrder = async (o) => {
     firstActiveFulfillment?.created_at || null;
 
   // Fetch delivery time
-  const orderFulfillment = await getOrderFulfillmentData(o.id);
+  const delivery = await getDeliveryWindow(shop, o);
   const expectedDeliveryDate = formatDeliveryDate(
-    orderFulfillment?.delivery_method?.max_delivery_date_time ||
-      orderFulfillment?.delivery_method?.min_delivery_date_time,
+    delivery?.maxDeliveryDateTime || delivery?.minDeliveryDateTime,
   );
 
   const formattedOrder = {
@@ -2448,10 +2701,13 @@ const ALL_COUNTRY_CODES = (() => {
 })();
 
 // Names of the countries a store does NOT ship to, so policy text about
-// them can be left out of its answers.
+// them can be left out of its answers. Compared by name, once each: Node
+// also names old codes (DD -> "Germany", FX -> "France"), which must not
+// list a country the store ships to.
 const notShippingCountryNames = (shipsTo) => {
-  const ships = new Set(shipsTo || []);
-  return ALL_COUNTRY_CODES.filter((c) => !ships.has(c)).map(countryName);
+  const ships = new Set((shipsTo || []).map(countryName));
+  const names = new Set(ALL_COUNTRY_CODES.map(countryName));
+  return [...names].filter((name) => !ships.has(name));
 };
 
 const formatShippingRates = (payload) => {
@@ -2505,6 +2761,9 @@ module.exports = {
   countryName,
   notShippingCountryNames,
   formatOrder,
+  findOrderByNumber,
+  findLatestOrderByEmail,
+  fetchOrderTransactions,
   ShopifyOrderEditor,
   formatOrderTransactions,
   searchProductsByNames,
