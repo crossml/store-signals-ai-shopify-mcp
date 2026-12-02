@@ -27,7 +27,6 @@ const {
   returnRequestMutation,
 } = require("./graphql_queries");
 const {
-  SHOPIFY_API_VERSION,
   MCP_NAME,
   MCP_VERSION,
   callShopifyApi,
@@ -50,6 +49,9 @@ const {
   countryName,
   notShippingCountryNames,
   formatOrder,
+  findOrderByNumber,
+  findLatestOrderByEmail,
+  fetchOrderTransactions,
   ShopifyOrderEditor,
   formatOrderTransactions,
   searchProductsByNames,
@@ -117,6 +119,9 @@ const createMcpServer = (configs = {}) => {
       "createMcpServer: missing required config (baseUrl / storefrontAccessToken / adminAccessToken / storeCode / sessionId / widgetKey)",
     );
   }
+
+  // What every Shopify Admin GraphQL helper needs to reach this store.
+  const shop = { baseUrl, storefrontAccessToken, adminAccessToken };
 
   // Initialize the MCP server
   const server = new McpServer({
@@ -1957,27 +1962,10 @@ const createMcpServer = (configs = {}) => {
     },
     async ({ email, order_id, phone, zip_code, surname }) => {
       try {
-        let orders = [];
-
         // 1. Fetch from Shopify by Order ID if provided
         if (order_id) {
           const cleanOrderId = String(order_id).replace(/^#/, "").trim();
-          let response = await callShopifyApi(
-            baseUrl,
-            storefrontAccessToken,
-            adminAccessToken,
-            "GET",
-            `/admin/api/${SHOPIFY_API_VERSION}/orders.json?name=${encodeURIComponent(cleanOrderId)}&status=any`,
-          );
-
-          orders = response?.orders || [];
-
-          const currentOrder = orders.find(
-            (o) =>
-              o?.order_number == cleanOrderId ||
-              o?.name == `#${cleanOrderId}` ||
-              o?.name == cleanOrderId,
-          );
+          const currentOrder = await findOrderByNumber(shop, cleanOrderId);
 
           if (!currentOrder) {
             return {
@@ -2011,7 +1999,7 @@ const createMcpServer = (configs = {}) => {
             };
           }
 
-          const formattedOrder = await formatOrder(currentOrder);
+          const formattedOrder = await formatOrder(currentOrder, shop);
 
           return {
             content: [
@@ -2084,21 +2072,7 @@ const createMcpServer = (configs = {}) => {
     async ({ order_id, email, reason }) => {
       try {
         const cleanOrderId = String(order_id).replace(/^#/, "").trim();
-        const response = await callShopifyApi(
-          baseUrl,
-          storefrontAccessToken,
-          adminAccessToken,
-          "GET",
-          `/admin/api/${SHOPIFY_API_VERSION}/orders.json?name=${encodeURIComponent(cleanOrderId)}&status=any`,
-        );
-
-        // The name search can return other orders too: take only an exact match.
-        const order = (response?.orders || []).find(
-          (o) =>
-            o?.order_number == cleanOrderId ||
-            o?.name == `#${cleanOrderId}` ||
-            o?.name == cleanOrderId,
-        );
+        const order = await findOrderByNumber(shop, cleanOrderId);
         if (!order) {
           return {
             content: [{ type: "text", text: `Order #${order_id} not found.` }],
@@ -2106,7 +2080,7 @@ const createMcpServer = (configs = {}) => {
           };
         }
 
-        const formatted = await formatOrder(order);
+        const formatted = await formatOrder(order, shop);
 
         if (order.cancelled_at) {
           return {
@@ -2271,21 +2245,7 @@ const createMcpServer = (configs = {}) => {
       });
       try {
         const cleanOrderId = String(order_id).replace(/^#/, "").trim();
-        const response = await callShopifyApi(
-          baseUrl,
-          storefrontAccessToken,
-          adminAccessToken,
-          "GET",
-          `/admin/api/${SHOPIFY_API_VERSION}/orders.json?name=${encodeURIComponent(cleanOrderId)}&status=any`,
-        );
-
-        // The name search can return other orders too: take only an exact match.
-        const order = (response?.orders || []).find(
-          (o) =>
-            o?.order_number == cleanOrderId ||
-            o?.name == `#${cleanOrderId}` ||
-            o?.name == cleanOrderId,
-        );
+        const order = await findOrderByNumber(shop, cleanOrderId);
         if (!order) return refuse(`Order #${cleanOrderId} not found.`);
         if ((order.email || "").toLowerCase() !== email.toLowerCase()) {
           return refuse("The email doesn't match this order.");
@@ -2381,20 +2341,7 @@ const createMcpServer = (configs = {}) => {
   // Returns { order } or { error } in plain words.
   const findCustomerOrder = async (order_id, email) => {
     const cleanOrderId = String(order_id).replace(/^#/, "").trim();
-    const response = await callShopifyApi(
-      baseUrl,
-      storefrontAccessToken,
-      adminAccessToken,
-      "GET",
-      `/admin/api/${SHOPIFY_API_VERSION}/orders.json?name=${encodeURIComponent(cleanOrderId)}&status=any`,
-    );
-    // The name search can return other orders too: take only an exact match.
-    const order = (response?.orders || []).find(
-      (o) =>
-        o?.order_number == cleanOrderId ||
-        o?.name == `#${cleanOrderId}` ||
-        o?.name == cleanOrderId,
-    );
+    const order = await findOrderByNumber(shop, cleanOrderId);
     if (!order) return { error: `Order #${cleanOrderId} not found.` };
     if (!verifyOrderIdentity(order, { email }).verified) {
       return { error: "The email doesn't match this order." };
@@ -2864,15 +2811,7 @@ const createMcpServer = (configs = {}) => {
         // 1. Fetch from Shopify by Order ID if provided
         if (order_id) {
           const cleanOrderId = String(order_id).replace(/^#/, "").trim();
-          let orderResponse = await callShopifyApi(
-            baseUrl,
-            storefrontAccessToken,
-            adminAccessToken,
-            "GET",
-            `/admin/api/${SHOPIFY_API_VERSION}/orders.json?name=${encodeURIComponent(cleanOrderId)}&status=any`,
-          );
-
-          currentOrder = orderResponse?.orders?.[0];
+          currentOrder = await findOrderByNumber(shop, cleanOrderId);
 
           if (!currentOrder) {
             return {
@@ -2886,18 +2825,8 @@ const createMcpServer = (configs = {}) => {
             };
           }
         } else if (customerEmail) {
-          let response = await callShopifyApi(
-            baseUrl,
-            storefrontAccessToken,
-            adminAccessToken,
-            "GET",
-            `/admin/api/${SHOPIFY_API_VERSION}/orders.json?email=${encodeURIComponent(customerEmail)}&status=any`,
-          );
-          if (
-            !response ||
-            !Array.isArray(response.orders) ||
-            response.orders.length === 0
-          ) {
+          currentOrder = await findLatestOrderByEmail(shop, customerEmail);
+          if (!currentOrder) {
             return {
               content: [
                 {
@@ -2908,7 +2837,6 @@ const createMcpServer = (configs = {}) => {
               isError: false,
             };
           }
-          currentOrder = response.orders[0];
         } else {
           return {
             content: [
@@ -2936,17 +2864,11 @@ const createMcpServer = (configs = {}) => {
         }
 
         // Get transactions
-        const transactionResponse = await callShopifyApi(
-          baseUrl,
-          storefrontAccessToken,
-          adminAccessToken,
-          "GET",
-          `/admin/api/${SHOPIFY_API_VERSION}/orders/${currentOrder.id}/transactions.json`,
-        );
+        const transactions = await fetchOrderTransactions(shop, currentOrder);
 
         const formattedTransactions = formatOrderTransactions(
           currentOrder,
-          transactionResponse?.transactions || [],
+          transactions,
         );
 
         return {
@@ -3012,17 +2934,9 @@ const createMcpServer = (configs = {}) => {
       try {
         let restOrder = null;
         if (order_id) {
-          //1. Find the order via REST (same pattern as get_order_detail)
+          //1. Find the order (same pattern as get_order_detail)
           const cleanOrderId = String(order_id).replace(/^#/, "").trim();
-          let ordersResponse = await callShopifyApi(
-            baseUrl,
-            storefrontAccessToken,
-            adminAccessToken,
-            "GET",
-            `/admin/api/${SHOPIFY_API_VERSION}/orders.json?name=${encodeURIComponent(cleanOrderId)}&status=any`,
-          );
-
-          restOrder = ordersResponse?.orders?.[0];
+          restOrder = await findOrderByNumber(shop, cleanOrderId);
 
           if (!restOrder) {
             return {
@@ -3036,18 +2950,8 @@ const createMcpServer = (configs = {}) => {
             };
           }
         } else if (customerEmail) {
-          let response = await callShopifyApi(
-            baseUrl,
-            storefrontAccessToken,
-            adminAccessToken,
-            "GET",
-            `/admin/api/${SHOPIFY_API_VERSION}/orders.json?email=${encodeURIComponent(customerEmail)}&status=any`,
-          );
-          if (
-            !response ||
-            !Array.isArray(response.orders) ||
-            response.orders.length === 0
-          ) {
+          restOrder = await findLatestOrderByEmail(shop, customerEmail);
+          if (!restOrder) {
             return {
               content: [
                 {
@@ -3058,7 +2962,6 @@ const createMcpServer = (configs = {}) => {
               isError: false,
             };
           }
-          restOrder = response.orders[0];
         } else {
           return {
             content: [
@@ -3686,19 +3589,8 @@ const createMcpServer = (configs = {}) => {
           };
         }
 
-        const response = await callShopifyApi(
-          baseUrl,
-          storefrontAccessToken,
-          adminAccessToken,
-          "GET",
-          `/admin/api/${SHOPIFY_API_VERSION}/orders.json?email=${encodeURIComponent(customerEmail)}&status=any`,
-        );
-
-        if (
-          !response ||
-          !Array.isArray(response.orders) ||
-          response.orders.length === 0
-        ) {
+        const latestOrder = await findLatestOrderByEmail(shop, customerEmail);
+        if (!latestOrder) {
           return {
             content: [
               {
@@ -3710,8 +3602,7 @@ const createMcpServer = (configs = {}) => {
           };
         }
 
-        const latestOrder = response.orders[0];
-        const formattedOrder = await formatOrder(latestOrder);
+        const formattedOrder = await formatOrder(latestOrder, shop);
 
         return {
           content: [
