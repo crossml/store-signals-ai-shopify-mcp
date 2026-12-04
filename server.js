@@ -123,6 +123,13 @@ const createMcpServer = (configs = {}) => {
   // What every Shopify Admin GraphQL helper needs to reach this store.
   const shop = { baseUrl, storefrontAccessToken, adminAccessToken };
 
+  // How an order is proven to be the customer's. A logged-in customer proves
+  // it with their own account email only: details typed in the chat (another
+  // email, a surname, a zip) never open someone else's order. A guest proves
+  // it with what they typed.
+  const orderIdentity = (typed) =>
+    customerEmail ? { email: customerEmail } : typed;
+
   // Initialize the MCP server
   const server = new McpServer({
     name: MCP_NAME,
@@ -1980,12 +1987,10 @@ const createMcpServer = (configs = {}) => {
           }
 
           // Perform guest identity verification (or use authenticated email for logged-in users)
-          const verification = verifyOrderIdentity(currentOrder, {
-            email: email || customerEmail,
-            phone,
-            zip_code,
-            surname,
-          });
+          const verification = verifyOrderIdentity(
+            currentOrder,
+            orderIdentity({ email, phone, zip_code, surname }),
+          );
 
           if (!verification.verified) {
             return {
@@ -2343,7 +2348,7 @@ const createMcpServer = (configs = {}) => {
     const cleanOrderId = String(order_id).replace(/^#/, "").trim();
     const order = await findOrderByNumber(shop, cleanOrderId);
     if (!order) return { error: `Order #${cleanOrderId} not found.` };
-    if (!verifyOrderIdentity(order, { email }).verified) {
+    if (!verifyOrderIdentity(order, orderIdentity({ email })).verified) {
       return { error: "The email doesn't match this order." };
     }
     return { order };
@@ -2849,12 +2854,10 @@ const createMcpServer = (configs = {}) => {
           };
         }
 
-        const verification = verifyOrderIdentity(currentOrder, {
-          email: email || customerEmail,
-          phone,
-          zip_code,
-          surname,
-        });
+        const verification = verifyOrderIdentity(
+          currentOrder,
+          orderIdentity({ email, phone, zip_code, surname }),
+        );
 
         if (!verification.verified) {
           return {
@@ -2974,12 +2977,10 @@ const createMcpServer = (configs = {}) => {
           };
         }
 
-        const verification = verifyOrderIdentity(restOrder, {
-          email: email || customerEmail,
-          phone,
-          zip_code,
-          surname,
-        });
+        const verification = verifyOrderIdentity(
+          restOrder,
+          orderIdentity({ email, phone, zip_code, surname }),
+        );
 
         if (!verification.verified) {
           return {
