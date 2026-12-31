@@ -385,6 +385,9 @@ const formatProducts = (
 // cap below so stores with thousands of products still get a representative
 // category list. Configurable since catalog size varies a lot per store.
 const CATEGORY_SCAN_MAX_PRODUCTS = 5000;
+// Fewest digits a typed phone must have to prove an order (a national number
+// without its country code is 8 to 10 digits).
+const MIN_PHONE_MATCH_DIGITS = 8;
 
 // Utility function to walk the product catalog (paginated, 250 per page) and
 // collect distinct category names, up to CATEGORY_SCAN_MAX_PRODUCTS products.
@@ -2402,8 +2405,13 @@ const verifyOrderIdentity = (
       .filter(Boolean)
       .map(cleanPhone);
 
+    // The same number with or without a country code ("+91 98..." vs
+    // "98..."). A few digits never match: "5" would open 1 order in 10.
     const isPhoneMatch = orderPhones.some((p) => {
       if (!p || !targetPhone) return false;
+      if (Math.min(p.length, targetPhone.length) < MIN_PHONE_MATCH_DIGITS) {
+        return false;
+      }
       return (
         p === targetPhone || p.endsWith(targetPhone) || targetPhone.endsWith(p)
       );

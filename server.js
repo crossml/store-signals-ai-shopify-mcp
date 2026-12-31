@@ -123,12 +123,33 @@ const createMcpServer = (configs = {}) => {
   // What every Shopify Admin GraphQL helper needs to reach this store.
   const shop = { baseUrl, storefrontAccessToken, adminAccessToken };
 
-  // How an order is proven to be the customer's. A logged-in customer proves
-  // it with their own account email only: details typed in the chat (another
-  // email, a surname, a zip) never open someone else's order. A guest proves
-  // it with what they typed.
-  const orderIdentity = (typed) =>
-    customerEmail ? { email: customerEmail } : typed;
+  // How an order is proven. Anyone may ask about any order, their own or a
+  // relative's: the details typed for it must match that order. A logged-in
+  // customer's own orders also match their account email, so they never
+  // have to type anything for those.
+  const checkOrderIdentity = (order, typed = {}) => {
+    if (customerEmail) {
+      const own = verifyOrderIdentity(order, { email: customerEmail });
+      if (own.verified) return own;
+      // Nothing typed for it but their own email: say what to ask for, not
+      // that a detail they never gave didn't match.
+      const accountEmail = customerEmail.trim().toLowerCase();
+      const typedEmail = String(typed.email || "")
+        .trim()
+        .toLowerCase();
+      const typedOther = ["phone", "zip_code", "surname"].some((key) =>
+        String(typed[key] || "").trim(),
+      );
+      if (!typedOther && (!typedEmail || typedEmail === accountEmail)) {
+        return {
+          verified: false,
+          failedField: "none",
+          message: `Order #${order.order_number} is not on this customer's account. To check it, ask for the email or phone number used on that order.`,
+        };
+      }
+    }
+    return verifyOrderIdentity(order, typed);
+  };
 
   // Initialize the MCP server
   const server = new McpServer({
@@ -1986,11 +2007,14 @@ const createMcpServer = (configs = {}) => {
             };
           }
 
-          // Perform guest identity verification (or use authenticated email for logged-in users)
-          const verification = verifyOrderIdentity(
-            currentOrder,
-            orderIdentity({ email, phone, zip_code, surname }),
-          );
+          // The typed details must match the order (a logged-in customer's own
+          // orders also match their account email).
+          const verification = checkOrderIdentity(currentOrder, {
+            email,
+            phone,
+            zip_code,
+            surname,
+          });
 
           if (!verification.verified) {
             return {
@@ -2348,7 +2372,7 @@ const createMcpServer = (configs = {}) => {
     const cleanOrderId = String(order_id).replace(/^#/, "").trim();
     const order = await findOrderByNumber(shop, cleanOrderId);
     if (!order) return { error: `Order #${cleanOrderId} not found.` };
-    if (!verifyOrderIdentity(order, orderIdentity({ email })).verified) {
+    if (!checkOrderIdentity(order, { email }).verified) {
       return { error: "The email doesn't match this order." };
     }
     return { order };
@@ -2854,10 +2878,12 @@ const createMcpServer = (configs = {}) => {
           };
         }
 
-        const verification = verifyOrderIdentity(
-          currentOrder,
-          orderIdentity({ email, phone, zip_code, surname }),
-        );
+        const verification = checkOrderIdentity(currentOrder, {
+          email,
+          phone,
+          zip_code,
+          surname,
+        });
 
         if (!verification.verified) {
           return {
@@ -2977,10 +3003,12 @@ const createMcpServer = (configs = {}) => {
           };
         }
 
-        const verification = verifyOrderIdentity(
-          restOrder,
-          orderIdentity({ email, phone, zip_code, surname }),
-        );
+        const verification = checkOrderIdentity(restOrder, {
+          email,
+          phone,
+          zip_code,
+          surname,
+        });
 
         if (!verification.verified) {
           return {
